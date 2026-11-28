@@ -27,6 +27,10 @@ public:
 
     // A node's data, translated into the actual suits of the board it was loaded for. Per-hand
     // arrays follow hands(player); strategy and action_ev are action-major ([a * H + h]).
+    //
+    // Every per-hand array may be empty: the writer chooses which fields to store, and nodes past
+    // its detail street keep only `summary`. The metadata's "fields" and "detailStreets" say what
+    // a given file holds.
     struct Node {
         State state = State::NotStored;
         size_t template_id = 0;

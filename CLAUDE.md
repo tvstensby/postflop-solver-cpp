@@ -71,7 +71,9 @@ build-vscode/solver/Release/postflop-solver.exe game.json --output result.json
 - `--solution <file.pfsol>` writes the complete solved tree, every street and card, as a binary
   file that is read one node at a time (`documentation/SolverFileFormat.md`,
   `solver/src/solution_file.hpp`, reader in `solver/src/solution_reader.hpp`). When the format
-  changes, update the specification and bump its version.
+  changes, update the specification and bump its version. It prunes rarely played lines by
+  default, because without that a deep river solve runs to gigabytes; see "Keeping the file small"
+  in `README.md` for what each option is worth.
 - Both repositories build on their own. `third-party/nlohmann` is a copy of the one in
   `../poker-tools/third-party/nlohmann`. Keep the copies at the same version.
   `third-party/miniz` (MIT, release 3.1.2) compresses the solution file and is only in this

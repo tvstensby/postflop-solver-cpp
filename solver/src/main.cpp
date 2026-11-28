@@ -10,7 +10,9 @@
 #include <pfs/solver.hpp>
 #include <pfs/utility.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +66,15 @@ void print_usage() {
                  "Solution file options:\n"
                  "  --solution-streets <street> The last street stored: flop, turn or river\n"
                  "                              (default: river).\n"
+                 "  --solution-detail-streets <street>\n"
+                 "                              The last street with per-hand data (default:\n"
+                 "                              river). Deeper nodes keep only their summary, so\n"
+                 "                              the tree stays navigable at a fraction of the size.\n"
+                 "  --solution-fields <list>    The per-hand fields to store, comma separated:\n"
+                 "                              strategy, actionEv, weight, ev, equity. Also 'all',\n"
+                 "                              or 'summary' for none of them. The default leaves\n"
+                 "                              out ev, which is the strategy-weighted average of\n"
+                 "                              actionEv for the acting player.\n"
                  "  --solution-precision <p>    u16 (default) or f32, the exact values.\n"
                  "  --solution-codec <codec>    zlib (default) or none.\n"
                  "  --solution-prune <percent>  Leave out what follows an action the range takes\n"
@@ -71,8 +82,37 @@ void print_usage() {
                  "  --solution-prune-line <percent>\n"
                  "                              Leave out lines played less often than this, the\n"
                  "                              product of the frequencies of their actions\n"
-                 "                              (default: 0, off).\n",
-                 kDefaultIterations, kDefaultExploitabilityPercent);
+                 "                              (default: %g). This is the setting that decides\n"
+                 "                              whether a deep river solve is megabytes or\n"
+                 "                              gigabytes; 0 stores every line.\n",
+                 kDefaultIterations, kDefaultExploitabilityPercent, kDefaultPruneLinePercent);
+}
+
+// A comma-separated list of per-hand field names, or "all" / "summary".
+bool parse_fields(const std::string& text, unsigned& fields) {
+    if (text == "all") {
+        fields = kAllFields;
+        return true;
+    }
+    if (text == "summary" || text == "none") {
+        fields = 0;
+        return true;
+    }
+    const std::pair<const char*, unsigned> known[] = {
+        {"strategy", kFieldStrategy}, {"actionev", kFieldActionEv}, {"weight", kFieldWeight},
+        {"ev", kFieldEv},             {"equity", kFieldEquity}};
+    fields = 0;
+    for (size_t at = 0; at <= text.size();) {
+        const size_t comma = std::min(text.find(',', at), text.size());
+        std::string name = text.substr(at, comma - at);
+        for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const auto* match = std::find_if(std::begin(known), std::end(known),
+                                        [&](const auto& k) { return name == k.first; });
+        if (match == std::end(known)) return false;
+        fields |= match->second;
+        at = comma + 1;
+    }
+    return true;
 }
 
 bool parse_street(const std::string& text, pfs::BoardState& street) {
@@ -135,6 +175,13 @@ int run(int argc, char* argv[]) {
         } else if (arg == "--solution-streets" && i + 1 < argc) {
             if (!parse_street(argv[++i], solution_settings.max_street))
                 return fail(std::string("invalid street '") + argv[i] + "' (flop, turn or river)");
+        } else if (arg == "--solution-detail-streets" && i + 1 < argc) {
+            if (!parse_street(argv[++i], solution_settings.detail_street))
+                return fail(std::string("invalid street '") + argv[i] + "' (flop, turn or river)");
+        } else if (arg == "--solution-fields" && i + 1 < argc) {
+            if (!parse_fields(argv[++i], solution_settings.fields))
+                return fail(std::string("invalid field list '") + argv[i] +
+                            "' (strategy, actionEv, weight, ev, equity, all or summary)");
         } else if (arg == "--solution-precision" && i + 1 < argc) {
             const std::string value = argv[++i];
             if (value != "u16" && value != "f32")

@@ -210,15 +210,54 @@ range requests, so the file never has to fit in memory. Options:
 | Option | Default | Meaning |
 |---|---|---|
 | `--solution-streets flop\|turn\|river` | `river` | The last street stored |
+| `--solution-detail-streets flop\|turn\|river` | `river` | The last street with per-hand data; deeper nodes keep only their summary |
+| `--solution-fields <list>` | all but `ev` | The per-hand fields to store |
 | `--solution-precision u16\|f32` | `u16` | 16-bit values, or the exact 32-bit floats |
 | `--solution-codec zlib\|none` | `zlib` | Compression of each node |
 | `--solution-prune <percent>` | 0 (off) | Leave out what follows an action the range takes less often than this |
-| `--solution-prune-line <percent>` | 0 (off) | Leave out lines played less often than this |
+| `--solution-prune-line <percent>` | 0.1 | Leave out lines played less often than this |
 
-For the example game `simulations/input/KcQdJs_basic_game.json` (132 and 103 combos, 52,684
-nodes), the solution file is 60 MB and takes 4 seconds to write. It is 46 MB with
-`--solution-prune-line 1`, 25 MB with `--solution-prune-line 5`, and 1.4 MB with
-`--solution-streets turn`. `solver/src/solution_reader.hpp` is a C++ reader.
+### Keeping the file small
+
+Size is driven by the number of stored nodes, and a deep river tree spends nearly all of it on
+lines that are almost never played. Measured on a 2178-node tree with 269 and 224 combos
+(`--board AcTd6c`, 2.7 million nodes if nothing is left out):
+
+| Setting | Size |
+|---|---:|
+| every field, nothing pruned | 7.14 GB |
+| `--solution-prune 2.5`, nothing else | 5.05 GB |
+| `--solution-prune-line 0.01` | 1.23 GB |
+| **the defaults** (`--solution-prune-line 0.1`, no `ev`) | **0.31 GB** |
+| the defaults, plus `--solution-fields strategy,actionEv` | 0.19 GB |
+| the defaults, plus `--solution-detail-streets turn` | 0.03 GB |
+
+**`--solution-prune-line` is the setting that matters**, because each pruned turn action removes
+every river segment below it. It defaults to 0.1%, which keeps every line played at least once in
+a thousand hands; `0` stores everything. `--solution-prune` on its own is weak by comparison: it
+removes a rare action's subtree but not the compounding along a line.
+
+Two further levers:
+
+- `--solution-detail-streets turn` keeps per-hand data on the flop and turn and only the summary
+  (both players' average EV and equity, the combo counts and the action frequencies) on the river.
+  Every node stays navigable, and on the tree above this is the difference between 0.31 GB and
+  0.03 GB. With nothing pruned at all it still brings 7.14 GB down to 0.29 GB.
+- `--solution-fields` chooses the per-hand fields. `ev` is left out by default: for the acting
+  player it is exactly the strategy-weighted average of `actionEv`, and the summary carries both
+  players' averages at every node. Dropping it saves about 17%. `strategy,actionEv` alone is the
+  minimum that still describes the strategy.
+
+Those figures come from a 20-iteration solve. A converged one has sharper strategies, so pruning
+removes more, not less.
+
+What does *not* help, both measured: storing only the hands with a non-zero weight saves 1.5–2%,
+because zlib already removes the zeros, and quantising to coarser steps saves about 13%.
+
+The smaller example game `simulations/input/KcQdJs_basic_game.json` (132 and 103 combos) gives
+49 MB with the defaults, against 60 MB for every field with nothing pruned. It has one bet size
+per street, so there is little for the line prune to remove — the savings there come almost
+entirely from leaving out `ev`. `solver/src/solution_reader.hpp` is a C++ reader.
 
 nlohmann/json, which it uses for parsing, is included in `third-party/nlohmann` (MIT), and
 miniz, which compresses the solution file, in `third-party/miniz` (MIT). It is built when

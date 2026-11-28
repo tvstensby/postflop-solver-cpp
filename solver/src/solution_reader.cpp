@@ -261,11 +261,16 @@ pfs::Result<SolutionReader::Node> SolutionReader::load(size_t template_id, std::
                 actual[row * num_hands + h] = values[row * num_hands + pm[h]];
 
         switch (id) {
+            // Either of the two action-major fields gives the action count, since the writer may
+            // have been asked for only one of them.
             case FieldId::Strategy:
                 node.num_actions = count / num_hands;
                 node.strategy = std::move(actual);
                 break;
-            case FieldId::ActionEv: node.action_ev = std::move(actual); break;
+            case FieldId::ActionEv:
+                node.num_actions = count / num_hands;
+                node.action_ev = std::move(actual);
+                break;
             case FieldId::Weight: node.weight[player] = std::move(actual); break;
             case FieldId::NormalizedWeight: node.normalized_weight[player] = std::move(actual); break;
             case FieldId::Ev: node.ev[player] = std::move(actual); break;

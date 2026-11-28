@@ -1,7 +1,8 @@
 # Solution file format
 
-Format id `postflop-solver/solution`, version 1.1, extension `.pfsol`. 1.1 added the risk-premium
-metadata keys, which a 1.0 reader ignores. `postflop-solver --solution`
+Format id `postflop-solver/solution`, version 1.2, extension `.pfsol`. 1.1 added the risk-premium
+metadata keys and 1.2 the stored-field keys, both of which an older reader ignores.
+`postflop-solver --solution`
 writes it (`solver/src/solution_file.hpp`), and `solver/src/solution_reader.hpp` is a C++ reader.
 The writer does not use zstd or the byte-shuffle filter, and it does not write NormalizedWeight
 fields. All three are part of the format, and readers should support them.
@@ -192,7 +193,9 @@ entirely. It reuses the field names of the game and result files where they mean
   "solve": { "iterations": 80, "exploitability": 16.989, "exploitabilityPercent": 0.2265,
              "seconds": 3.451, "memoryMB": 113.5 },
   "storedStreets": ["flop", "turn", "river"],
-  "pruning": { "minActionFrequencyPercent": 1.0, "minLineFrequencyPercent": 0.0 },
+  "detailStreets": ["flop", "turn", "river"],
+  "fields": ["strategy", "actionEv", "weight", "equity"],
+  "pruning": { "minActionFrequencyPercent": 0.0, "minLineFrequencyPercent": 0.1 },
   "hands": { "OOP": ["2d2c", "2h2c", "..."], "IP": ["5d5c", "..."] },
   "initialWeights": { "OOP": [1.0, 1.0, "..."], "IP": [0.2, "..."] },
   "groups": [
@@ -218,6 +221,10 @@ entirely. It reuses the field names of the game and result files where they mean
   risk-adjusted rather than chips: they do not sum to the pot, and a fold is not worth 0.
 - `storedStreets`: the streets whose segments are in the file. If the river is missing, every
   river chance entry is `NotStored`.
+- `detailStreets` and `fields`: which per-hand fields a reader can expect, and down to which
+  street. A node deeper than `detailStreets` carries only its Summary, so it still has the action
+  frequencies and both players' averages but no per-hand arrays. A reader must cope with a field
+  being absent in any case, so these are a convenience, not a contract.
 - `pruning`: the thresholds the writer pruned with (§7), or `null` if the tree is not pruned. A
   threshold of 0 means that criterion was not used. This is for display only, because readers take
   pruning from the slot states and chance entries.
@@ -418,10 +425,16 @@ Terminal nodes have none.
 - In Summary, EV and equity are averages weighted by the normalized weights, `combos` is the sum
   of the reach weights, and `freq` are the range frequencies of the actions, as `rangeFrequencies`
   in the result file. At chance nodes `A` = 0.
-- Fields 1 and 2 only exist at action nodes. At chance nodes the default set is 3, 5, 6 and 7.
-- **Default set**: 1, 2, 3, 5, 6 and 7 (one copy of 3, 5 and 6 per player). Field 4 is optional.
-  Weights can be derived from the ancestors' strategies, and normalized weights from the weights,
-  but storing them makes every node readable on its own with a single read.
+- Fields 1 and 2 only exist at action nodes.
+- **What the writer stores by default**: 1, 2, 3, 6 and 7, with one copy of 3 and 6 per player.
+  Weights can be derived from the ancestors' strategies and normalized weights (field 4) from the
+  weights, but storing weights makes every node readable on its own with a single read. Field 5 is
+  left out: for the acting player it is exactly the strategy-weighted average of field 2, and
+  field 7 carries both players' averages at every node.
+- **Any field may be absent.** The writer's `--solution-fields` chooses the set, and
+  `--solution-detail-streets` reduces nodes past a given street to field 7 alone, which keeps the
+  tree navigable at a fraction of the size. A reader must therefore treat every per-hand field as
+  optional; the metadata's `fields` and `detailStreets` say what to expect.
 - A reader ignores field ids it does not know. New fields are minor-version changes.
 - Values for hands with weight 0 are written as 0 and have no meaning. Non-finite values are
   written as 0.
@@ -542,10 +555,12 @@ The writer is part of `postflop-solver` (`solver/src/solution_file.{hpp,cpp}`). 
 ```
 postflop-solver game.json [--output result.json] --solution result.pfsol
     [--solution-streets flop|turn|river]      deepest street stored, default river
+    [--solution-detail-streets flop|turn|river]  deepest street with per-hand fields, default river
+    [--solution-fields <list>]               per-hand fields, default all but ev
     [--solution-precision u16|f32]            default u16
     [--solution-codec zlib|none]              default zlib
     [--solution-prune <percent>]              prune below this action frequency, default 0 (off)
-    [--solution-prune-line <percent>]         prune below this line frequency, default 0 (off)
+    [--solution-prune-line <percent>]         prune below this line frequency, default 0.1
 ```
 
 Example: `--solution-prune 1` leaves out everything after an action that the range takes less

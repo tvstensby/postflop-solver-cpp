@@ -286,19 +286,21 @@ struct NodeData {
     std::vector<double> frequencies;  // the range frequency of each action
 };
 
-// The data of the interpreter's current node, which must be an action or a chance node.
+// The data of the interpreter's current node, which must be an action or a chance node. `fields`
+// is the set of per-hand fields to emit; Summary is always emitted, and the action frequencies are
+// always computed because pruning depends on them.
 NodeData compute_node(pfs::PostFlopGame& game, uint32_t template_id, bool action_node,
-                      bool full_precision) {
+                      bool full_precision, unsigned fields_wanted) {
     game.cache_normalized_weights();
     NodeData out;
     std::vector<Field> fields;
+    const auto wanted = [fields_wanted](unsigned bit) { return (fields_wanted & bit) != 0; };
 
     if (action_node) {
         const size_t player = game.current_player();
         const uint8_t p = static_cast<uint8_t>(player);
         const size_t num_hands = game.num_private_hands(player);
         const std::vector<float> strategy = game.strategy();
-        const std::vector<float> action_ev = game.expected_values_detail(player);
         const size_t num_actions = strategy.size() / num_hands;
         const std::span<const float> weights = game.normalized_weights(player);
 
@@ -312,15 +314,17 @@ NodeData compute_node(pfs::PostFlopGame& game, uint32_t template_id, bool action
         }
         for (double& f : out.frequencies) f = total > 0.0 ? f / total : 0.0;
 
-        if (full_precision) {
-            fields.push_back(encode_f32(FieldId::Strategy, p, strategy));
-            fields.push_back(encode_f32(FieldId::ActionEv, p, action_ev));
-        } else {
-            fields.push_back(encode_strategy(p, strategy, num_actions, num_hands));
-            fields.push_back(encode_signed(FieldId::ActionEv, p, action_ev));
+        if (wanted(kFieldStrategy))
+            fields.push_back(full_precision ? encode_f32(FieldId::Strategy, p, strategy)
+                                            : encode_strategy(p, strategy, num_actions, num_hands));
+        if (wanted(kFieldActionEv)) {
+            const std::vector<float> action_ev = game.expected_values_detail(player);
+            fields.push_back(full_precision ? encode_f32(FieldId::ActionEv, p, action_ev)
+                                            : encode_signed(FieldId::ActionEv, p, action_ev));
         }
     }
 
+    // The Summary needs both players' averages, so these are computed whatever is emitted.
     std::array<std::vector<float>, 2> ev;
     std::array<std::vector<float>, 2> equity;
     for (size_t q = 0; q < 2; ++q) {
@@ -328,21 +332,24 @@ NodeData compute_node(pfs::PostFlopGame& game, uint32_t template_id, bool action
         equity[q] = game.equity(q);
     }
 
-    for (size_t q = 0; q < 2; ++q) {
-        const uint8_t p = static_cast<uint8_t>(q);
-        fields.push_back(full_precision ? encode_f32(FieldId::Weight, p, game.weights(q))
-                                        : encode_scaled(FieldId::Weight, p, game.weights(q)));
-    }
-    for (size_t q = 0; q < 2; ++q) {
-        const uint8_t p = static_cast<uint8_t>(q);
-        fields.push_back(full_precision ? encode_f32(FieldId::Ev, p, ev[q])
-                                        : encode_signed(FieldId::Ev, p, ev[q]));
-    }
-    for (size_t q = 0; q < 2; ++q) {
-        const uint8_t p = static_cast<uint8_t>(q);
-        fields.push_back(full_precision ? encode_f32(FieldId::Equity, p, equity[q])
-                                        : encode_unit(FieldId::Equity, p, equity[q]));
-    }
+    if (wanted(kFieldWeight))
+        for (size_t q = 0; q < 2; ++q) {
+            const uint8_t p = static_cast<uint8_t>(q);
+            fields.push_back(full_precision ? encode_f32(FieldId::Weight, p, game.weights(q))
+                                            : encode_scaled(FieldId::Weight, p, game.weights(q)));
+        }
+    if (wanted(kFieldEv))
+        for (size_t q = 0; q < 2; ++q) {
+            const uint8_t p = static_cast<uint8_t>(q);
+            fields.push_back(full_precision ? encode_f32(FieldId::Ev, p, ev[q])
+                                            : encode_signed(FieldId::Ev, p, ev[q]));
+        }
+    if (wanted(kFieldEquity))
+        for (size_t q = 0; q < 2; ++q) {
+            const uint8_t p = static_cast<uint8_t>(q);
+            fields.push_back(full_precision ? encode_f32(FieldId::Equity, p, equity[q])
+                                            : encode_unit(FieldId::Equity, p, equity[q]));
+        }
 
     std::vector<float> summary(kSummaryFixed + out.frequencies.size());
     for (size_t q = 0; q < 2; ++q) {
@@ -471,8 +478,12 @@ public:
             history.resize(base);
             history.insert(history.end(), node.local_path.begin(), node.local_path.end());
             game_.apply_history(history);
+            // Past the detail street a node keeps only its Summary.
+            const unsigned fields =
+                group.street <= settings_.detail_street ? settings_.fields : 0u;
             NodeData data = compute_node(game_, static_cast<uint32_t>(id),
-                                         node.kind == NodeKind::Action, settings_.full_precision);
+                                         node.kind == NodeKind::Action, settings_.full_precision,
+                                         fields);
             frequencies[s] = std::move(data.frequencies);
             blobs[s] = std::move(data.payload);
         }
@@ -617,6 +628,23 @@ ordered_json build_metadata(pfs::PostFlopGame& game, const GameFile& file, const
     for (int s = static_cast<int>(game.tree_config().initial_state); s <= static_cast<int>(settings.max_street); ++s)
         streets.push_back(kStreetNames[s]);
     out["storedStreets"] = streets;
+
+    // Which per-hand fields a reader can expect, and down to which street. Nodes deeper than
+    // detailStreets carry only their Summary.
+    ordered_json detail = ordered_json::array();
+    for (int s = static_cast<int>(game.tree_config().initial_state);
+         s <= static_cast<int>(std::min(settings.detail_street, settings.max_street)); ++s)
+        detail.push_back(kStreetNames[s]);
+    out["detailStreets"] = detail;
+    ordered_json field_names = ordered_json::array();
+    for (const auto& [bit, name] : {std::pair{kFieldStrategy, "strategy"},
+                                    std::pair{kFieldActionEv, "actionEv"},
+                                    std::pair{kFieldWeight, "weight"},
+                                    std::pair{kFieldEv, "ev"},
+                                    std::pair{kFieldEquity, "equity"}})
+        if ((settings.fields & bit) != 0) field_names.push_back(name);
+    out["fields"] = field_names;
+
     if (settings.prune_action_percent > 0.0 || settings.prune_line_percent > 0.0)
         out["pruning"] = {{"minActionFrequencyPercent", settings.prune_action_percent},
                           {"minLineFrequencyPercent", settings.prune_line_percent}};

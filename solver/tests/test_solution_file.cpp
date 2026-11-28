@@ -243,11 +243,20 @@ std::vector<char> file_bytes(const std::filesystem::path& path) {
     return std::vector<char>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
+// Everything stored, nothing pruned: what the round-trip tests need, since they compare every
+// node and every field against the interpreter. The shipped defaults deliberately do less.
+SolutionSettings everything() {
+    SolutionSettings settings;
+    settings.fields = kAllFields;
+    settings.prune_line_percent = 0.0;
+    return settings;
+}
+
 }  // namespace
 
 PFS_TEST(solution, round_trip_full_precision) {
     for (const Spot* spot : {&kMonotone, &kTurn}) {
-        SolutionSettings settings;
+        SolutionSettings settings = everything();
         settings.full_precision = true;
         const std::filesystem::path path = temp_path("full");
         const SolutionStats stats = write(*spot, settings, path);
@@ -262,14 +271,14 @@ PFS_TEST(solution, round_trip_full_precision) {
 PFS_TEST(solution, round_trip_quantized) {
     for (const Spot* spot : {&kMonotone, &kTurn}) {
         const std::filesystem::path path = temp_path("u16");
-        write(*spot, SolutionSettings{}, path);
+        write(*spot, everything(), path);
         if (std::unique_ptr<SolutionReader> reader = open(path)) check_round_trip(*spot, *reader, true);
         std::filesystem::remove(path);
     }
 }
 
 PFS_TEST(solution, uncompressed_and_deterministic) {
-    SolutionSettings settings;
+    SolutionSettings settings = everything();
     const std::filesystem::path a = temp_path("a");
     const std::filesystem::path b = temp_path("b");
     const std::filesystem::path raw = temp_path("raw");
@@ -285,7 +294,7 @@ PFS_TEST(solution, uncompressed_and_deterministic) {
 }
 
 PFS_TEST(solution, stored_streets) {
-    SolutionSettings settings;
+    SolutionSettings settings = everything();
     settings.max_street = BoardState::Turn;
     const std::filesystem::path path = temp_path("turn");
     write(kTurn, settings, path);
@@ -310,6 +319,79 @@ PFS_TEST(solution, stored_streets) {
     std::filesystem::remove(path);
 }
 
+// The shipped defaults leave out Ev and prune rare lines, which is what keeps a deep river solve
+// to a sane size. Everything else a reader needs is still there.
+PFS_TEST(solution, defaults_leave_out_ev_and_prune_rare_lines) {
+    static_assert(kDefaultPruneLinePercent == 0.1);
+    static_assert((kDefaultFields & kFieldEv) == 0u, "Ev is derivable and is left out by default");
+    static_assert(kDefaultFields == (kAllFields & ~kFieldEv), "everything else stays");
+
+    const std::filesystem::path all = temp_path("all");
+    const std::filesystem::path def = temp_path("def");
+    const uint64_t all_bytes = write(kMonotone, everything(), all).file_bytes;
+    const uint64_t def_bytes = write(kMonotone, SolutionSettings{}, def).file_bytes;
+    CHECK(def_bytes < all_bytes);
+
+    if (std::unique_ptr<SolutionReader> reader = open(def)) {
+        const nlohmann::json& meta = reader->metadata();
+        CHECK_EQ(meta["fields"].size(), size_t{4});
+        CHECK(std::find(meta["fields"].begin(), meta["fields"].end(), "ev") == meta["fields"].end());
+        CHECK_NEAR(meta["pruning"]["minLineFrequencyPercent"].get<double>(), 0.1, 0.0);
+
+        // Ev is gone; the rest is intact, and the Summary still carries both players' averages.
+        size_t checked = 0;
+        for_each_node(meta["tree"], kMonotone.deals, [&](size_t id, const Deal& cards) {
+            const Result<SolutionReader::Node> node = reader->load(id, cards);
+            if (!node || node.value().state != SolutionReader::State::Stored) return;
+            CHECK(node.value().ev[0].empty() && node.value().ev[1].empty());
+            CHECK(!node.value().weight[0].empty());
+            CHECK(!node.value().equity[0].empty());
+            CHECK(node.value().summary.size() >= 6);
+            ++checked;
+        });
+        CHECK(checked > 10);
+    }
+    for (const auto& p : {all, def}) std::filesystem::remove(p);
+}
+
+// Past the detail street a node keeps only its Summary, so the whole tree stays navigable.
+PFS_TEST(solution, detail_streets_keeps_only_the_summary_deeper_down) {
+    SolutionSettings settings = everything();
+    settings.detail_street = BoardState::Turn;
+    const std::filesystem::path path = temp_path("detail");
+    const std::filesystem::path full = temp_path("detailfull");
+    const uint64_t small = write(kMonotone, settings, path).file_bytes;
+    const uint64_t big = write(kMonotone, everything(), full).file_bytes;
+    CHECK(small < big);
+
+    if (std::unique_ptr<SolutionReader> reader = open(path)) {
+        const nlohmann::json& meta = reader->metadata();
+        CHECK_EQ(meta["detailStreets"].size(), size_t{2});  // flop and turn
+        CHECK_EQ(meta["storedStreets"].size(), size_t{3});
+        size_t shallow = 0;
+        size_t deep = 0;
+        for_each_node(meta["tree"], kMonotone.deals, [&](size_t id, const Deal& cards) {
+            const Result<SolutionReader::Node> node = reader->load(id, cards);
+            CHECK(node.is_ok());
+            if (!node) return;
+            // Every node is still stored and still has its summary.
+            CHECK(node.value().state == SolutionReader::State::Stored);
+            CHECK(node.value().summary.size() >= 6);
+            if (meta["tree"][id]["street"] == "river") {
+                CHECK(node.value().strategy.empty());
+                CHECK(node.value().weight[0].empty());
+                ++deep;
+            } else {
+                CHECK(!node.value().weight[0].empty());
+                ++shallow;
+            }
+        });
+        CHECK(shallow > 0);
+        CHECK(deep > 0);
+    }
+    for (const auto& p : {path, full}) std::filesystem::remove(p);
+}
+
 // Pruned exactly where an action on the path is below the action threshold, or the product of
 // the frequencies on the path is below the line threshold. Only represented cards are dealt, so
 // the interpreter's frequencies are the ones the writer saw.
@@ -317,11 +399,11 @@ PFS_TEST(solution, pruning) {
     PostFlopGame& game = solved_game(kTurn);
     const std::vector<Deal> deals = {{card("3c")}, {card("Ah")}};
     const std::filesystem::path full_path = temp_path("unpruned");
-    const uint64_t full_size = write(kTurn, SolutionSettings{}, full_path).file_bytes;
+    const uint64_t full_size = write(kTurn, everything(), full_path).file_bytes;
     std::filesystem::remove(full_path);
 
     for (const auto& [action_percent, line_percent] : {std::pair{20.0, 0.0}, std::pair{0.0, 10.0}}) {
-        SolutionSettings settings;
+        SolutionSettings settings = everything();
         settings.prune_action_percent = action_percent;
         settings.prune_line_percent = line_percent;
         const std::filesystem::path path = temp_path("pruned");
