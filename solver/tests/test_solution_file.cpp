@@ -90,8 +90,7 @@ SolutionStats write(const Spot& spot, const SolutionSettings& settings, const st
     file.version = 2;
     file.source = "test";
     file.start_id = "OOP:0";
-    file.flop = spot.flop;
-    file.turn = spot.turn ? spot.turn : "";
+    file.board = {spot.flop, spot.turn ? spot.turn : "", ""};
     file.ranges = {kOop, kIp};
     file.tree_config = tree_config(spot);
     SolveSettings solve_settings;

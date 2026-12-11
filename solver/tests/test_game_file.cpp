@@ -71,14 +71,15 @@ PFS_TEST(game_file, tree_ranges_and_board_make_a_game) {
     Result<GameFile> file = read_tree_file(tree_path);
     CHECK(file.is_ok());
     if (!file) return;
-    CHECK(file.value().flop.empty());
+    CHECK(file.value().boards.empty());
     CHECK(file.value().tree_config.starting_pot == 6500);
     CHECK(file.value().chip_scale == 1000.0);
     CHECK(file.value().nodes.size() == 2);
 
     CHECK(set_board(file.value(), "KcQdJs").is_ok());
-    CHECK(file.value().flop == "KcQdJs");
-    CHECK(file.value().turn.empty() && file.value().river.empty());
+    CHECK(file.value().board.flop == "KcQdJs");
+    CHECK(file.value().boards.size() == 1);
+    CHECK(file.value().board.turn.empty() && file.value().board.river.empty());
 
     // A range file without the stacks and pot is fine, and gives no warning.
     std::string warning = "unchanged";
@@ -144,7 +145,8 @@ PFS_TEST(game_file, board_must_match_the_street_the_tree_starts_on) {
     Result<GameFile> file = read_tree_file(path);
     if (file) {
         CHECK(set_board(file.value(), "KcQdJsTh").is_ok());
-        CHECK(file.value().flop == "KcQdJs" && file.value().turn == "Th" && file.value().river.empty());
+        CHECK(file.value().board.flop == "KcQdJs" && file.value().board.turn == "Th");
+        CHECK(file.value().board.river.empty());
     }
     std::filesystem::remove(path);
 }
@@ -210,4 +212,45 @@ PFS_TEST(game_file, wrong_kind_of_file_is_refused) {
     CHECK(!read_tree_file("does-not-exist.json").is_ok());
     std::filesystem::remove(tree_path);
     std::filesystem::remove(range_path);
+}
+
+// Version 4 has an array of boards, the versions before it a single one.
+PFS_TEST(game_file, version_4_has_an_array_of_boards) {
+    const auto with_boards = [](const std::string& version, const std::string& boards) {
+        std::string text = game_json();
+        const std::string old_version = "\"version\": 2";
+        const std::string old_board = R"({ "flop": "KcQdJs", "turn": null, "river": null })";
+        text.replace(text.find(old_version), old_version.size(), "\"version\": " + version);
+        text.replace(text.find(old_board), old_board.size(), boards);
+        return write_file("boards.json", text);
+    };
+    const std::string two = R"([ { "flop": "KcQdJs", "turn": null, "river": null },
+                                 { "flop": "actd8d", "turn": null, "river": null } ])";
+
+    Result<GameFile> file = read_game_file(with_boards("4", two));
+    CHECK(file.is_ok());
+    if (file) {
+        CHECK_EQ(file.value().boards.size(), size_t{2});
+        CHECK(file.value().board.flop == "KcQdJs");
+        CHECK(board_name(file.value().boards[1]) == "AcTd8d");
+        CHECK(check_boards(file.value()).is_ok());
+
+        // The same flop in another order would be solved twice.
+        file.value().boards[1].flop = "JsKcQd";
+        CHECK(!check_boards(file.value()).is_ok());
+        // A bad card, a repeated card and a board for another street are found as well.
+        file.value().boards[1].flop = "AcTd8x";
+        CHECK(!check_boards(file.value()).is_ok());
+        file.value().boards[1].flop = "AcTd8d";
+        file.value().boards[1].turn = "2c";
+        CHECK(!check_boards(file.value()).is_ok());
+        file.value().tree_config.initial_state = BoardState::Turn;
+        file.value().boards = {{"AcTd8d", "Td", ""}};
+        CHECK(!check_boards(file.value()).is_ok());
+    }
+
+    CHECK(!read_game_file(with_boards("4", "[]")).is_ok());
+    CHECK(!read_game_file(with_boards("4", R"({ "flop": "KcQdJs", "turn": null, "river": null })")).is_ok());
+    CHECK(!read_game_file(with_boards("2", two)).is_ok());
+    std::filesystem::remove(std::filesystem::temp_directory_path() / "pfs_game_file_test_boards.json");
 }

@@ -115,9 +115,10 @@ void add_solve_fields(ordered_json& out, const GameFile& file, const std::string
     out["rangesFile"] = file.ranges_source.empty() ? ordered_json(nullptr) : ordered_json(file.ranges_source);
     out["ranges"] = {{"OOP", file.ranges[0]}, {"IP", file.ranges[1]}};
     out["chipScale"] = file.chip_scale;
-    out["board"] = {{"flop", file.flop},
-                    {"turn", file.turn.empty() ? ordered_json(nullptr) : ordered_json(file.turn)},
-                    {"river", file.river.empty() ? ordered_json(nullptr) : ordered_json(file.river)}};
+    const Board& board = file.board;
+    out["board"] = {{"flop", board.flop},
+                    {"turn", board.turn.empty() ? ordered_json(nullptr) : ordered_json(board.turn)},
+                    {"river", board.river.empty() ? ordered_json(nullptr) : ordered_json(board.river)}};
 
     // Both players' premiums are reported even when they are 0, so a reader never has to guess
     // whether the EVs below are chips or risk-adjusted.

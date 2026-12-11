@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -37,6 +38,29 @@ Result<pfs::BoardState> parse_board_state(const std::string& text) {
 
 std::string optional_card(const json& value) {
     return value.is_null() ? std::string() : value.get<std::string>();
+}
+
+Board read_board(const json& item) {
+    return {item.at("flop").get<std::string>(), optional_card(item.at("turn")),
+            optional_card(item.at("river"))};
+}
+
+// Parses the cards of a board into the card configuration.
+pfs::Status read_cards(const Board& board, pfs::CardConfig& config) {
+    Result<std::array<pfs::Card, 3>> flop = pfs::flop_from_str(board.flop);
+    if (!flop) return pfs::Status::err("Flop: " + flop.error());
+    config.flop = flop.value();
+    if (!board.turn.empty()) {
+        Result<pfs::Card> turn = pfs::card_from_str(board.turn);
+        if (!turn) return pfs::Status::err("Turn: " + turn.error());
+        config.turn = turn.value();
+    }
+    if (!board.river.empty()) {
+        Result<pfs::Card> river = pfs::card_from_str(board.river);
+        if (!river) return pfs::Status::err("River: " + river.error());
+        config.river = river.value();
+    }
+    return pfs::Status::ok();
 }
 
 std::string line_to_string(const std::vector<Action>& line) {
@@ -135,7 +159,7 @@ Result<GameFile> read_game_file(const std::filesystem::path& path) {
         if (data.value("format", "") != "poker-tools/game")
             return Result<GameFile>::err(path.string() + " is not a poker-tools exporter game file");
         const int version = data.value("version", 0);
-        if (version < 1 || version > 3)
+        if (version < 1 || version > 4)
             return Result<GameFile>::err("Unsupported game file version " +
                                          std::to_string(data.value("version", 0)));
 
@@ -145,9 +169,16 @@ Result<GameFile> read_game_file(const std::filesystem::path& path) {
         file.gto_ranges = version >= 2;
         file.source = data.value("source", "");
         file.start_id = data.at("start").at("id").get<std::string>();
-        file.flop = data.at("board").at("flop").get<std::string>();
-        file.turn = optional_card(data.at("board").at("turn"));
-        file.river = optional_card(data.at("board").at("river"));
+        const json& board = data.at("board");
+        if (version < 4) {
+            file.boards.push_back(read_board(board));
+        } else {
+            if (!board.is_array() || board.empty())
+                return Result<GameFile>::err("Invalid game file " + path.string() +
+                                             ": board must be a non-empty array of boards");
+            for (const json& item : board) file.boards.push_back(read_board(item));
+        }
+        file.board = file.boards.front();
         file.ranges[0] = data.at("ranges").at("OOP").get<std::string>();
         file.ranges[1] = data.at("ranges").at("IP").get<std::string>();
         pfs::Status premium = read_risk_premium(data, file.risk_premium_percent);
@@ -184,6 +215,17 @@ Result<GameFile> read_tree_file(const std::filesystem::path& path) {
     }
 }
 
+std::string board_name(const Board& board) {
+    std::string name;
+    for (const char c : board.flop + board.turn + board.river) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (std::isspace(u)) continue;  // flop_from_str allows spaces between the cards
+        // Rank and suit alternate.
+        name += static_cast<char>(name.size() % 2 == 0 ? std::toupper(u) : std::tolower(u));
+    }
+    return name;
+}
+
 pfs::Status set_board(GameFile& file, const std::string& board) {
     // Three, four or five cards, e.g. "KcQdJs" or "KcQdJsTh2c".
     if (board.size() != 6 && board.size() != 8 && board.size() != 10)
@@ -200,9 +242,9 @@ pfs::Status set_board(GameFile& file, const std::string& board) {
                                                                              : "river") +
                                 ", so the board needs " + std::to_string(expected) + " cards, not " +
                                 std::to_string(cards));
-    file.flop = board.substr(0, 6);
-    file.turn = cards >= 4 ? board.substr(6, 2) : std::string();
-    file.river = cards >= 5 ? board.substr(8, 2) : std::string();
+    file.board = {board.substr(0, 6), cards >= 4 ? board.substr(6, 2) : std::string(),
+                  cards >= 5 ? board.substr(8, 2) : std::string()};
+    file.boards = {file.board};
     return pfs::Status::ok();
 }
 
@@ -322,20 +364,37 @@ Result<pfs::CardConfig> build_card_config(const GameFile& file) {
         config.range[player] = range.value();
     }
 
-    Result<std::array<pfs::Card, 3>> flop = pfs::flop_from_str(file.flop);
-    if (!flop) return Result<pfs::CardConfig>::err("Flop: " + flop.error());
-    config.flop = flop.value();
-    if (!file.turn.empty()) {
-        Result<pfs::Card> turn = pfs::card_from_str(file.turn);
-        if (!turn) return Result<pfs::CardConfig>::err("Turn: " + turn.error());
-        config.turn = turn.value();
-    }
-    if (!file.river.empty()) {
-        Result<pfs::Card> river = pfs::card_from_str(file.river);
-        if (!river) return Result<pfs::CardConfig>::err("River: " + river.error());
-        config.river = river.value();
-    }
+    pfs::Status cards = read_cards(file.board, config);
+    if (!cards) return Result<pfs::CardConfig>::err(cards.error());
     return config;
+}
+
+pfs::Status check_boards(const GameFile& file) {
+    const pfs::BoardState state = file.tree_config.initial_state;
+    const size_t expected = state == pfs::BoardState::Flop ? 3 : state == pfs::BoardState::Turn ? 4 : 5;
+
+    // The flop is sorted by flop_from_str, so the same flop in another order is a duplicate.
+    std::set<std::array<pfs::Card, 5>> seen;
+    for (const Board& board : file.boards) {
+        const std::string prefix = "Board " + board_name(board) + ": ";
+        pfs::CardConfig config;
+        const pfs::Status status = read_cards(board, config);
+        if (!status) return pfs::Status::err(prefix + status.error());
+
+        const bool turn = config.turn != pfs::NOT_DEALT;
+        const bool river = config.river != pfs::NOT_DEALT;
+        const size_t count = 3u + (turn ? 1u : 0u) + (river ? 1u : 0u);
+        if (count != expected || (river && !turn))
+            return pfs::Status::err(prefix + "the tree needs a board of " + std::to_string(expected) +
+                                    " cards");
+
+        const std::array<pfs::Card, 5> cards{config.flop[0], config.flop[1], config.flop[2],
+                                             config.turn, config.river};
+        if (std::set<pfs::Card>(cards.begin(), cards.begin() + count).size() != count)
+            return pfs::Status::err(prefix + "the cards must be unique");
+        if (!seen.insert(cards).second) return pfs::Status::err(prefix + "listed more than once");
+    }
+    return pfs::Status::ok();
 }
 
 }  // namespace pfs_solver

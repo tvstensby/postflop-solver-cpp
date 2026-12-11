@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <system_error>
+#include <vector>
 
 using namespace pfs_solver;
 
@@ -147,6 +149,122 @@ int fail(const std::string& message) {
     return EXIT_FAILURE;
 }
 
+// What is the same for every board.
+struct RunOptions {
+    std::string input_path;  // the game file, or the game tree file
+    bool from_tree = false;
+    SolveSettings settings;
+    SolutionSettings solution_settings;
+    bool quiet = false;
+};
+
+// Solves file.board and writes the outputs that have a path.
+int solve_board(const GameFile& file, const RunOptions& options, const std::filesystem::path& output_path,
+                const std::filesystem::path& solution_path) {
+    const SolveSettings& settings = options.settings;
+    const bool quiet = options.quiet;
+
+    pfs::Result<pfs::ActionTree> tree = build_action_tree(file);
+    if (!tree) return fail(tree.error());
+    pfs::Result<pfs::CardConfig> cards = build_card_config(file);
+    if (!cards) return fail(cards.error());
+    pfs::Result<std::unique_ptr<pfs::PostFlopGame>> built =
+        pfs::PostFlopGame::with_config(std::move(cards.value()), std::move(tree.value()));
+    if (!built) return fail("board " + board_name(file.board) + ": " + built.error());
+    pfs::PostFlopGame& game = *built.value();
+
+    SolveStats stats;
+    stats.threads = pfs::ThreadPool::global().num_threads();
+    const std::pair<uint64_t, uint64_t> memory = game.memory_usage();
+    stats.memory_bytes = settings.compression ? memory.second : memory.first;
+    const double pot = file.tree_config.starting_pot;
+    if (!quiet) {
+        std::printf("Solving %s on %s%s%s: %zu OOP and %zu IP hands, %.1f MB, %u threads\n",
+                    options.input_path.c_str(), board_name(file.board).c_str(),
+                    options.from_tree ? "" : " from ", options.from_tree ? "" : file.start_id.c_str(),
+                    game.num_private_hands(0), game.num_private_hands(1),
+                    static_cast<double>(stats.memory_bytes) / (1024.0 * 1024.0), stats.threads);
+        if (game.has_risk_premium()) {
+            const std::array<double, 2>& premium = file.risk_premium_percent;
+            std::printf("Risk premium: OOP %g%% (bubble factor %.4f), IP %g%% (%.4f). EVs are "
+                        "risk-adjusted, not chips.\n",
+                        premium[0], bubble_factor(premium[0]), premium[1], bubble_factor(premium[1]));
+        }
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    game.allocate_memory(settings.compression);
+
+    // The loop of pfs::solve, with progress as a percentage of the pot and the
+    // number of iterations kept.
+    const float target = static_cast<float>(pot * settings.target_exploitability_percent / 100.0);
+    float exploitability = pfs::compute_exploitability(game);
+    uint32_t iteration = 0;
+    while (iteration < settings.max_iterations && exploitability > target) {
+        pfs::solve_step(game, iteration);
+        ++iteration;
+        if (iteration % kCheckInterval == 0 || iteration == settings.max_iterations) {
+            exploitability = pfs::compute_exploitability(game);
+            if (!quiet) {
+                std::printf("\riteration %u / %u: exploitability %.3f%% of pot", iteration,
+                            settings.max_iterations, 100.0 * exploitability / pot);
+                std::fflush(stdout);
+            }
+        }
+    }
+    pfs::finalize(game);
+    stats.iterations = iteration;
+    stats.exploitability = exploitability;
+    stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (!quiet)
+        std::printf("%sSolved in %u iterations, %.1f seconds: exploitability %.3f%% of pot\n",
+                    iteration > 0 ? "\n" : "", iteration, stats.seconds, 100.0 * exploitability / pot);
+
+    const std::string input_name = std::filesystem::path(options.input_path).filename().string();
+    if (!output_path.empty()) {
+        const nlohmann::ordered_json result = build_result(game, file, input_name, settings, stats);
+        std::ofstream stream(output_path, std::ios::binary);
+        if (!stream || !(stream << result.dump(2) << "\n"))
+            return fail("could not write " + output_path.string());
+    }
+
+    if (!solution_path.empty()) {
+        SolutionSettings solution_settings = options.solution_settings;
+        if (!quiet) {
+            solution_settings.progress = [](uint64_t segments) {
+                if (segments % 100 == 0) {
+                    std::printf("\rWriting the solution: %llu segments", static_cast<unsigned long long>(segments));
+                    std::fflush(stdout);
+                }
+            };
+        }
+        const auto solution_start = std::chrono::steady_clock::now();
+        const pfs::Result<SolutionStats> written =
+            write_solution(game, file, input_name, settings, stats, solution_settings, solution_path);
+        if (!written) return fail(written.error());
+        if (!quiet) {
+            const SolutionStats& s = written.value();
+            std::printf("\rWrote %s in %.1f seconds: %.1f MB, %llu segments, %llu nodes, %llu pruned\n",
+                        solution_path.string().c_str(),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - solution_start).count(),
+                        static_cast<double>(s.file_bytes) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(s.segments),
+                        static_cast<unsigned long long>(s.stored_nodes),
+                        static_cast<unsigned long long>(s.pruned_nodes + s.pruned_exits));
+        }
+    }
+    return EXIT_SUCCESS;
+}
+
+// Creates the folder of an output that gets one file per board. An empty path is an output that
+// was not asked for.
+bool make_folder(const std::string& path) {
+    if (path.empty()) return true;
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+    return std::filesystem::is_directory(path, error);
+}
+
 int run(int argc, char* argv[]) {
     std::string input_path;  // the game file, or the game tree file with --tree
     std::string tree_path;
@@ -262,94 +380,35 @@ int run(int argc, char* argv[]) {
     if (risk_premium_given) file.value().risk_premium_percent = risk_premium;
     apply_risk_premium(file.value());
 
-    pfs::Result<pfs::ActionTree> tree = build_action_tree(file.value());
-    if (!tree) return fail(tree.error());
-    pfs::Result<pfs::CardConfig> cards = build_card_config(file.value());
-    if (!cards) return fail(cards.error());
-    pfs::Result<std::unique_ptr<pfs::PostFlopGame>> built =
-        pfs::PostFlopGame::with_config(std::move(cards.value()), std::move(tree.value()));
-    if (!built) return fail(built.error());
-    pfs::PostFlopGame& game = *built.value();
+    const pfs::Status boards = check_boards(file.value());
+    if (!boards) return fail(boards.error());
 
-    SolveStats stats;
-    stats.threads = pfs::ThreadPool::global().num_threads();
-    const std::pair<uint64_t, uint64_t> memory = game.memory_usage();
-    stats.memory_bytes = settings.compression ? memory.second : memory.first;
-    const double pot = file.value().tree_config.starting_pot;
-    if (!quiet) {
-        const std::string board_text = file.value().flop + file.value().turn + file.value().river;
-        std::printf("Solving %s on %s%s%s: %zu OOP and %zu IP hands, %.1f MB, %u threads\n",
-                    input_path.c_str(), board_text.c_str(), from_tree ? "" : " from ",
-                    from_tree ? "" : file.value().start_id.c_str(), game.num_private_hands(0),
-                    game.num_private_hands(1), static_cast<double>(stats.memory_bytes) / (1024.0 * 1024.0),
-                    stats.threads);
-        if (game.has_risk_premium()) {
-            const std::array<double, 2>& premium = file.value().risk_premium_percent;
-            std::printf("Risk premium: OOP %g%% (bubble factor %.4f), IP %g%% (%.4f). EVs are "
-                        "risk-adjusted, not chips.\n",
-                        premium[0], bubble_factor(premium[0]), premium[1],
-                        bubble_factor(premium[1]));
-        }
-    }
+    RunOptions options;
+    options.input_path = input_path;
+    options.from_tree = from_tree;
+    options.settings = settings;
+    options.solution_settings = solution_settings;
+    options.quiet = quiet;
 
-    const auto start = std::chrono::steady_clock::now();
-    game.allocate_memory(settings.compression);
+    const std::vector<Board>& all = file.value().boards;
+    if (all.size() == 1) return solve_board(file.value(), options, output_path, solution_path);
 
-    // The loop of pfs::solve, with progress as a percentage of the pot and the
-    // number of iterations kept.
-    const float target = static_cast<float>(pot * settings.target_exploitability_percent / 100.0);
-    float exploitability = pfs::compute_exploitability(game);
-    uint32_t iteration = 0;
-    while (iteration < settings.max_iterations && exploitability > target) {
-        pfs::solve_step(game, iteration);
-        ++iteration;
-        if (iteration % kCheckInterval == 0 || iteration == settings.max_iterations) {
-            exploitability = pfs::compute_exploitability(game);
-            if (!quiet) {
-                std::printf("\riteration %u / %u: exploitability %.3f%% of pot", iteration,
-                            settings.max_iterations, 100.0 * exploitability / pot);
-                std::fflush(stdout);
-            }
-        }
-    }
-    pfs::finalize(game);
-    stats.iterations = iteration;
-    stats.exploitability = exploitability;
-    stats.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (!quiet)
-        std::printf("%sSolved in %u iterations, %.1f seconds: exploitability %.3f%% of pot\n",
-                    iteration > 0 ? "\n" : "", iteration, stats.seconds, 100.0 * exploitability / pot);
-
-    const std::string input_name = std::filesystem::path(input_path).filename().string();
-    if (!output_path.empty()) {
-        const nlohmann::ordered_json result = build_result(game, file.value(), input_name, settings, stats);
-        std::ofstream stream(output_path, std::ios::binary);
-        if (!stream || !(stream << result.dump(2) << "\n")) return fail("could not write " + output_path);
-    }
-
-    if (!solution_path.empty()) {
-        if (!quiet) {
-            solution_settings.progress = [](uint64_t segments) {
-                if (segments % 100 == 0) {
-                    std::printf("\rWriting the solution: %llu segments", static_cast<unsigned long long>(segments));
-                    std::fflush(stdout);
-                }
-            };
-        }
-        const auto solution_start = std::chrono::steady_clock::now();
-        const pfs::Result<SolutionStats> written = write_solution(
-            game, file.value(), input_name, settings, stats, solution_settings, solution_path);
-        if (!written) return fail(written.error());
-        if (!quiet) {
-            const SolutionStats& s = written.value();
-            std::printf("\rWrote %s in %.1f seconds: %.1f MB, %llu segments, %llu nodes, %llu pruned\n",
-                        solution_path.c_str(),
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - solution_start).count(),
-                        static_cast<double>(s.file_bytes) / (1024.0 * 1024.0),
-                        static_cast<unsigned long long>(s.segments),
-                        static_cast<unsigned long long>(s.stored_nodes),
-                        static_cast<unsigned long long>(s.pruned_nodes + s.pruned_exits));
-        }
+    // Several boards: the output paths are folders with a file per board.
+    for (const std::string& folder : {output_path, solution_path})
+        if (!make_folder(folder))
+            return fail("could not create the folder " + folder + " (with " + std::to_string(all.size()) +
+                        " boards, --output and --solution are folders)");
+    for (size_t i = 0; i < all.size(); ++i) {
+        file.value().board = all[i];
+        const std::string name = board_name(all[i]);
+        if (!quiet) std::printf("%sBoard %zu of %zu: %s\n", i > 0 ? "\n" : "", i + 1, all.size(), name.c_str());
+        const auto in_folder = [&](const std::string& folder, const char* extension) {
+            return folder.empty() ? std::filesystem::path()
+                                  : std::filesystem::path(folder) / (name + extension);
+        };
+        const int code = solve_board(file.value(), options, in_folder(output_path, ".json"),
+                                     in_folder(solution_path, ".pfsol"));
+        if (code != EXIT_SUCCESS) return code;
     }
     return EXIT_SUCCESS;
 }

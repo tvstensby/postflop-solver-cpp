@@ -165,6 +165,16 @@ postflop-solver game.json [--output result.json] [--solution result.pfsol] [--ra
                 [--risk-premium <oop> <ip>] [--quiet]
 ```
 
+A game file can have several boards (version 4, `board` is an array), which are solved one
+after the other with the same tree and ranges. `--output` and `--solution` are then folders,
+created if needed, with a file per board named after it, such as `AcTd8d.pfsol` and
+`AcTd8d.json`. All boards are checked before the first one is solved, and a board listed twice
+is refused. A game file with one board is written to the given file names as before.
+
+```sh
+postflop-solver game.json --solution solutions
+```
+
 `--ranges` solves the game tree with the ranges of a range file (`poker-tools/range`,
 e.g. preflop ranges exported by poker-tools' hrc-analyzer) instead of the game file's
 ranges. It warns when the range file's stack-to-pot ratio differs from the game's, if the
